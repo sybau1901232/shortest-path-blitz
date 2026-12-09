@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shortest Path Blitz solver — v4 (Phase 3B line-by-line audit).
+"""Shortest Path Blitz solver — v4.1 (Phase 3B line-by-line audit + 3C fixes).
 
 v4 (Phase 3B) keeps the v3.1 core and applies 7 surgical fixes,
 each A/B-measured on Python 3.13 (only proven winners kept):
@@ -7,6 +7,11 @@ each A/B-measured on Python 3.13 (only proven winners kept):
 (3) packed-int heap + local MASK/SHIFT in the dict engine, (4) Dial
 with power-of-2 buckets + bitmask, (5) specialized inner loops,
 (6) 2-tier Dial + overflow heap for mid-range weights, (7) validation.
+v4.1 (Phase 3C) fixes the critical _dial2_full overflow-skip bug (cur
+could pass the overflow minimum during an empty-bucket scan and then
+discard the live overflow node as stale, losing its whole subtree;
+caught by the adv-dial2 adversarial case) and moves the pending-dict
+build out of the full-SSSP branch that never uses it.
 The v3.1 monolith _dijkstra_packed is split into lean engines with
 NO dead branches:
 
@@ -283,11 +288,17 @@ def _dial2_full(src, adj, n, targets, ans_pair, cache, sink_skip,
     Buckets of size B=1024 hold relaxations with nd - cur < B (O(1),
     no heap); farther relaxations go to a packed overflow heap. When
     the buckets empty, cur jumps to the overflow minimum. Overflow
-    items due (d <= cur) are moved into the current bucket first --
-    due items always have d == cur, because cur advances by 1s and
-    the drain is checked every iteration, so the bucket order stays
-    exact. Zero weights work: nd - cur == 0 lands in the current
-    bucket. Sinks are recorded but never enqueued when sink_skip."""
+    items due (d <= cur) are moved into the current bucket first.
+    INVARIANT (3C fix): cur NEVER passes the overflow minimum. The old
+    scan advanced cur through empty buckets without checking overflow,
+    so an overflow item could fall behind cur and be discarded as stale
+    (dist[u] != cur) with its whole subtree unexpanded -- the adv-dial2
+    case caught exactly that (dist(2) came out -1 instead of 1205).
+    The scan now checks the overflow minimum before every step, and
+    due items are drained into the current bucket (which is already
+    counted in nonempty, so the count is never double-incremented).
+    Zero weights work: nd - cur == 0 lands in the current bucket.
+    Sinks are recorded but never enqueued when sink_skip."""
     BMASK = _B - 1
     buckets = [[] for _ in range(_B)]
     overflow = []
@@ -298,20 +309,9 @@ def _dial2_full(src, adj, n, targets, ans_pair, cache, sink_skip,
     cur = 0
     idx = 0
     while nonempty or overflow:
-        # Move due overflow items (d <= cur, hence d == cur) into the
-        # current bucket so the single drain loop below processes them.
-        while overflow and (overflow[0] >> _SHIFT) <= cur:
-            key = _pop(overflow)
-            d = key >> _SHIFT
-            u = key & _MASK
-            if d != dist[u]:
-                continue  # stale overflow entry
-            bkt = buckets[idx]
-            if not bkt:
-                nonempty += 1
-            bkt.append(u)
         if not nonempty:
-            # Buckets empty: jump cur to the overflow minimum.
+            # Buckets empty: jump cur straight to the minimum valid
+            # overflow item (never past it).
             key = _pop(overflow)
             d = key >> _SHIFT
             u = key & _MASK
@@ -321,10 +321,33 @@ def _dial2_full(src, adj, n, targets, ans_pair, cache, sink_skip,
             idx = cur & BMASK
             buckets[idx].append(u)
             nonempty = 1
-        # Advance to the next non-empty bucket and drain it fully.
-        while not buckets[idx]:
-            idx = (idx + 1) & BMASK
-            cur += 1
+        else:
+            # Advance to the next non-empty bucket, but NEVER let cur
+            # pass an overflow item's distance: check the overflow
+            # minimum before every step. (3C fix: the old scan jumped
+            # over due overflow items, which were then discarded as
+            # stale at cur+ and their subtrees never expanded.)
+            while not buckets[idx]:
+                if overflow and (overflow[0] >> _SHIFT) <= cur:
+                    key = _pop(overflow)
+                    d = key >> _SHIFT
+                    u = key & _MASK
+                    if d == dist[u]:
+                        buckets[idx].append(u)
+                        nonempty += 1
+                        break
+                    continue  # stale overflow entry; re-check
+                idx = (idx + 1) & BMASK
+                cur += 1
+        # Drain any remaining valid overflow items with d == cur into
+        # buckets[idx]. buckets[idx] is already counted in nonempty
+        # (it is non-empty here), so do NOT increment it.
+        while overflow and (overflow[0] >> _SHIFT) <= cur:
+            key = _pop(overflow)
+            d = key >> _SHIFT
+            u = key & _MASK
+            if d == dist[u]:
+                buckets[idx].append(u)
         b = buckets[idx]
         while b:
             u = b.pop()
@@ -459,13 +482,16 @@ def solve(data: bytes) -> bytes:
             for t in targets:
                 ans_pair[(s, t)] = b"-1"
             continue
-        pending = {t: (s, t) for t in targets}
+        # (3C) Build pending ONLY in the branches that use it (dict and
+        # early-stop). The full-SSSP branch never touches pending, so
+        # allocating it there wasted a dict of up to 50k entries.
         if many_sources:
+            pending = {t: (s, t) for t in targets}
             _dijkstra_dict(s, adj, pending, ans_pair, cache)
             # Whatever is left in pending was never settled: unreachable.
             for pair in pending.values():
                 ans_pair[pair] = b"-1"
-        elif len(pending) > 1000:
+        elif len(targets) > 1000:
             # Full SSSP: Dial for tiny weights, 2-tier Dial for
             # mid-range max_w (f08 class), else specialized heap.
             if max_w <= 256:
@@ -481,6 +507,7 @@ def solve(data: bytes) -> bytes:
             else:
                 _dijkstra_full_nozero(s, adj, n, targets, ans_pair, cache)
         else:
+            pending = {t: (s, t) for t in targets}
             if has_zero:
                 _dijkstra_early_zero(s, adj, n, pending, ans_pair, cache)
             else:
