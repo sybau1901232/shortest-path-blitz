@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-hamsyh-shortest-path-blitz-fastest-solver-wins-2c8a95d6/sybau1901232/shortest-path-blitz/rank.svg)](https://make.fun/bounty/u-hamsyh-shortest-path-blitz-fastest-solver-wins-2c8a95d6/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-shortest-path-blitz-fastest-solver-wins-2c8a95d6)
 [![reward](https://make.fun/badge/u-hamsyh-shortest-path-blitz-fastest-solver-wins-2c8a95d6/sybau1901232/shortest-path-blitz/reward.svg)](https://make.fun/bounty/u-hamsyh-shortest-path-blitz-fastest-solver-wins-2c8a95d6?utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-shortest-path-blitz-fastest-solver-wins-2c8a95d6)
 
-Fastest exact single-source shortest path solver in pure Python 3.13 stdlib, built for make.fun's “Shortest Path Blitz: Fastest Solver Wins” bounty, $2 in USDC. Grouped Dijkstra (heapq, exact integers) once per distinct query source, with early stop when that source's targets settle. File I/O only: reads `<id>.in` from `MAKEFUN_INPUT_DIR`, writes `<id>.out` to `MAKEFUN_OUTPUT_DIR`.
+Fastest exact single-source shortest path solver in pure Python 3.13 stdlib, built for make.fun's “Shortest Path Blitz: Fastest Solver Wins” bounty, $2 in USDC. v4 groups queries by source (deduped as pairs), then runs specialized tight-loop Dijkstra engines per source — packed heap, zero-weight fast stack, Dial buckets for tiny weights, and a 2-tier Dial with overflow heap for mid-range weights — with early stop when that source's targets settle. File I/O only: reads `<id>.in` from `MAKEFUN_INPUT_DIR`, writes `<id>.out` to `MAKEFUN_OUTPUT_DIR`.
 
 ## Run it
 

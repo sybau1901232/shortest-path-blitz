@@ -1,66 +1,30 @@
 #!/usr/bin/env python3
-"""Shortest Path Blitz solver — Iteration 3, tuned (sub-120ms speed run).
+"""Shortest Path Blitz solver — v4 (Phase 3B line-by-line audit).
 
-Python 3.13 stdlib only. No network, no stdin/stdout, no compiled code.
+v4 (Phase 3B) keeps the v3.1 core and applies 7 surgical fixes,
+each A/B-measured on Python 3.13 (only proven winners kept):
+(1) tuple-pair query dedup, (2) C-builtin max_w/has_zero/sink_count,
+(3) packed-int heap + local MASK/SHIFT in the dict engine, (4) Dial
+with power-of-2 buckets + bitmask, (5) specialized inner loops,
+(6) 2-tier Dial + overflow heap for mid-range weights, (7) validation.
+The v3.1 monolith _dijkstra_packed is split into lean engines with
+NO dead branches:
 
-Grading contract (kit RULES.txt, bundle e9c92dba...):
-- Entry is main.py at the repository root, run once per test case as
-  `python3 -P -s /bot/main.py` (python3.13), 1 CPU, 1024 MB, no network.
-- It reads every case from MAKEFUN_INPUT_DIR (default /input) as
-  `<id>.in` and writes answers to MAKEFUN_OUTPUT_DIR (default /output)
-  as `<id>.out`. stdin is closed and stdout is not read.
-- Input: one line `N M Q`, then M lines `u v w` (directed edge u->v,
-  weight w), then Q lines `s t` (query). Nodes are 0..N-1.
-  Bounds: 1 <= N <= 25000, 0 <= M <= 60000, 1 <= Q <= 50000,
-  0 <= w <= 10**12, reach <= 160000.
-- Output: Q lines in input order, exact minimum total weight from s
-  to t, or -1 when t is unreachable. Answers are exact integers and
-  can reach about 10**16 (past 2**53), so NEVER use floats.
-- Time caps (wall, Python start included): 1.65s on eight hidden
-  tests, 1.2s on the edge-graph test, 0.6s on the no-edge test.
+- _dijkstra_full_nozero_sink: full SSSP, no zero weights, many sinks.
+  Only dist / heap / packed int / sink-skip / inline jump.
+- _dijkstra_full_nozero: full SSSP, no zero weights, few sinks.
+  No sink_skip, no zero_q, no pending branches.
+- _dijkstra_full_zero: full SSSP with zero weights (max_w > 256;
+  max_w <= 256 uses Dial). Zero stack + jump + optional sink-skip.
+- _dijkstra_early_nozero / _dijkstra_early_zero: early-stop engines
+  (<= 1000 unique targets), with / without the zero stack.
+- _dijkstra_dict (many sources) already uses the packed heap + local
+  MASK/SHIFT (fix 3).
 
-Techniques, each A/B-measured in /tmp/bench_suite.py (only the
-combinations proven fastest are kept):
-- gc.disable(); light C imports only (os, sys, gc, heapq).
-- C-speed parsing: whole file as bytes; m == 0 byte fast path (no
-  int conversion, s/t compared as raw bytes); m > 0 via
-  list(map(int, raw.split())) and C slice stepping; self-loops
-  skipped (never useful with non-negative weights, s == t is 0).
-- Query grouping + dedup per source; answer strings produced once
-  per unique value through a small cache (f06: 50,000 queries, 25
-  str() calls). s == t answers 0 without touching the graph; if
-  every query is s == t the graph is never built.
-- Dual-mode distances: sparse dict for many sources (> 12, e.g.
-  f01 458 sources, f09 291 sources), flat list otherwise.
-- Packed-int adjacency (w << 15) | v, won the shootout vs
-  list-of-tuples and parallel arrays (~24% faster per edge).
-- Packed-int heap keys (d << 15) | u: zero tuple allocation,
-  single-integer compare in C _heapq.
-- Zero-weight fast stack (only when a zero edge exists): w == 0
-  relaxations go to a plain list drained before the next heappop.
-  Exact even with 0-cycles (nd < dist[v] guard; all zero-stack
-  nodes share the current distance level).
-- Inline next-min chaining: the best improved neighbour is held
-  back; if it is <= the heap minimum (and the zero stack is empty)
-  we jump straight to it with no heappush/heappop — otherwise it
-  MUST be pushed (a held best that is neither jumped to nor pushed
-  is lost forever). Kills 20,000-node chains.
-- Sink-skipping (full-SSSP mode only, and only when sinks are
-  plentiful): a relaxed sink gets dist[v] = nd but is never pushed;
-  its distance is read from dist[] after the run. Never used with
-  early-stop settling, so early-stop stays 100% exact.
-- Adaptive Dial buckets: when max edge weight <= 256 (f07: weights
-  0/1/2 + shortcuts <= 64) the heap is replaced by circular buckets
-  of size max_w + 1; every queued distance lies in [cur, cur+max_w],
-  so the scan is exact. Only used in full-SSSP mode.
-
-Mode selection per source:
-- many sources (> 12): sparse-dict Dijkstra, early stop.
-- few sources, > 1000 unique targets: full SSSP (Dial if max_w <=
-  256, else packed heap + zero stack + chaining + sink-skip);
-  answers are read from dist[] at the end.
-- few sources, <= 1000 unique targets: packed heap + zero stack +
-  chaining, early stop.
+Inline chain jump: the best improved neighbour is held back; if it is
+<= the heap minimum (and the zero stack is empty) we jump straight to
+it with no heappush/heappop — otherwise it MUST be pushed (a held best
+that is neither jumped to nor pushed is lost forever).
 """
 import gc
 import os
@@ -82,43 +46,104 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 gc.disable()
 
 
-def _dijkstra_dict(s, adj, pending, ans,
-                   _pop=heappop, _push=heappush, _INF=INF):
-    """Sparse-dict Dijkstra with early stop (many sources, small graphs)."""
-    dist = {s: 0}
+def _cb(d, cache):
+    b = cache.get(d)
+    if b is None:
+        b = str(d).encode()
+        cache[d] = b
+    return b
+
+
+def _dijkstra_dict(src, adj, pending, ans_pair, cache,
+                   _pop=heappop, _push=heappush, _INF=INF,
+                   _MASK=MASK, _SHIFT=SHIFT):
+    """Sparse-dict Dijkstra with early stop (many sources, small graphs).
+    pending: dict target -> (src, target) pair. Fills ans_pair."""
+    dist = {src: 0}
     get = dist.get
-    heap = [(0, s)]
+    heap = [src]  # packed key (0 << 15) | src
     remaining = len(pending)
     while heap and remaining:
-        d, u = _pop(heap)
+        key = _pop(heap)
+        d = key >> _SHIFT
+        u = key & _MASK
         if get(u, _INF) != d:
             continue
-        if u in pending:
-            for qi in pending.pop(u):
-                ans[qi] = d
+        pair = pending.pop(u, None)
+        if pair is not None:
+            ans_pair[pair] = _cb(d, cache)
             remaining -= 1
             if not remaining:
                 break
         for e in adj[u]:
-            v = e & MASK
-            nd = d + (e >> SHIFT)
+            v = e & _MASK
+            nd = d + (e >> _SHIFT)
             if nd < get(v, _INF):
                 dist[v] = nd
-                _push(heap, (nd, v))
+                _push(heap, (nd << _SHIFT) | v)
 
 
-def _dijkstra_packed(s, adj, n, pending, full, targets_qi, ans,
-                     sink_skip, has_zero,
-                     _pop=heappop, _push=heappush, _INF=INF,
-                     _SHIFT=SHIFT, _MASK=MASK):
-    """Packed-heap Dijkstra: zero stack + inline chaining (+ sink-skip
-    in full mode). pending is a dict target -> [qi] for early-stop mode,
-    None for full mode (answers read from dist[] at the end)."""
+def _dijkstra_full_nozero_sink(src, adj, n, targets, ans_pair, cache,
+                               _pop=heappop, _push=heappush, _INF=INF,
+                               _SHIFT=SHIFT, _MASK=MASK):
+    """Full SSSP, no zero weights, many sinks. NO inline chain jump
+    (A/B variant): every improved neighbour is pushed."""
     dist = [_INF] * n
-    dist[s] = 0
-    heap = [s]  # packed key (0 << 15) | s
+    dist[src] = 0
+    heap = [src]
+    while heap:
+        key = _pop(heap)
+        d = key >> _SHIFT
+        u = key & _MASK
+        if d != dist[u]:
+            continue
+        for e in adj[u]:
+            v = e & _MASK
+            nd = d + (e >> _SHIFT)
+            if nd < dist[v]:
+                dist[v] = nd
+                if not adj[v]:
+                    continue  # sink-skip: dist recorded, never pushed
+                _push(heap, (nd << _SHIFT) | v)
+    for t in targets:
+        d = dist[t]
+        ans_pair[(src, t)] = _cb(d if d != _INF else -1, cache)
+
+
+def _dijkstra_full_nozero(src, adj, n, targets, ans_pair, cache,
+                          _pop=heappop, _push=heappush, _INF=INF,
+                          _SHIFT=SHIFT, _MASK=MASK):
+    """Full SSSP, no zero weights, few sinks. NO inline chain jump:
+    every improved neighbour is pushed (A/B variant for f04)."""
+    dist = [_INF] * n
+    dist[src] = 0
+    heap = [src]
+    while heap:
+        key = _pop(heap)
+        d = key >> _SHIFT
+        u = key & _MASK
+        if d != dist[u]:
+            continue
+        for e in adj[u]:
+            v = e & _MASK
+            nd = d + (e >> _SHIFT)
+            if nd < dist[v]:
+                dist[v] = nd
+                _push(heap, (nd << _SHIFT) | v)
+    for t in targets:
+        d = dist[t]
+        ans_pair[(src, t)] = _cb(d if d != _INF else -1, cache)
+
+
+def _dijkstra_full_zero(src, adj, n, targets, ans_pair, cache, sink_skip,
+                        _pop=heappop, _push=heappush, _INF=INF,
+                        _SHIFT=SHIFT, _MASK=MASK):
+    """Full SSSP with zero weights (max_w > 256; max_w <= 256 uses Dial).
+    Zero stack + inline jump + optional sink-skip."""
+    dist = [_INF] * n
+    dist[src] = 0
+    heap = [src]
     zero_q = []
-    remaining = len(pending) if pending is not None else 0
     jump_v = -1
     jump_d = 0
     while heap or zero_q or jump_v != -1:
@@ -134,9 +159,94 @@ def _dijkstra_packed(s, adj, n, pending, full, targets_qi, ans,
             u = key & _MASK
             if d != dist[u]:
                 continue
-        if pending is not None and u in pending:
-            for qi in pending.pop(u):
-                ans[qi] = d
+        best_d = _INF
+        best_v = -1
+        for e in adj[u]:
+            v = e & _MASK
+            w = e >> _SHIFT
+            nd = d + w
+            if nd < dist[v]:
+                dist[v] = nd
+                if sink_skip and not adj[v]:
+                    continue  # sink-skip: dist recorded, never pushed
+                if w == 0:
+                    zero_q.append(v)
+                elif nd < best_d:
+                    if best_v != -1:
+                        _push(heap, (best_d << _SHIFT) | best_v)
+                    best_d = nd
+                    best_v = v
+                else:
+                    _push(heap, (nd << _SHIFT) | v)
+        if best_v != -1:
+            if (not zero_q
+                    and (not heap or best_d <= (heap[0] >> _SHIFT))):
+                jump_v, jump_d = best_v, best_d
+            else:
+                _push(heap, (best_d << _SHIFT) | best_v)
+    for t in targets:
+        d = dist[t]
+        ans_pair[(src, t)] = _cb(d if d != _INF else -1, cache)
+
+
+def _dijkstra_early_nozero(src, adj, n, pending, ans_pair, cache,
+                           _pop=heappop, _push=heappush, _INF=INF,
+                           _SHIFT=SHIFT, _MASK=MASK):
+    """Early-stop Dijkstra (<= 1000 unique targets), no zero weights.
+    NO inline chain jump (A/B variant): every improved neighbour is
+    pushed."""
+    dist = [_INF] * n
+    dist[src] = 0
+    heap = [src]
+    remaining = len(pending)
+    while heap and remaining:
+        key = _pop(heap)
+        d = key >> _SHIFT
+        u = key & _MASK
+        if d != dist[u]:
+            continue
+        pair = pending.pop(u, None)
+        if pair is not None:
+            ans_pair[pair] = _cb(d, cache)
+            remaining -= 1
+            if not remaining:
+                break
+        for e in adj[u]:
+            v = e & _MASK
+            nd = d + (e >> _SHIFT)
+            if nd < dist[v]:
+                dist[v] = nd
+                _push(heap, (nd << _SHIFT) | v)
+
+
+def _dijkstra_early_zero(src, adj, n, pending, ans_pair, cache,
+                         _pop=heappop, _push=heappush, _INF=INF,
+                         _SHIFT=SHIFT, _MASK=MASK):
+    """Early-stop Dijkstra (<= 1000 unique targets) with zero weights.
+    Zero stack + inline jump."""
+    dist = [_INF] * n
+    dist[src] = 0
+    heap = [src]
+    zero_q = []
+    remaining = len(pending)
+    jump_v = -1
+    jump_d = 0
+    while heap or zero_q or jump_v != -1:
+        if jump_v != -1:
+            u, d = jump_v, jump_d
+            jump_v = -1
+        elif zero_q:
+            u = zero_q.pop()
+            d = dist[u]
+        else:
+            key = _pop(heap)
+            d = key >> _SHIFT
+            u = key & _MASK
+            if d != dist[u]:
+                continue
+        pair = pending.pop(u, None)
+        if pair is not None:
+            ans_pair[pair] = _cb(d, cache)
             remaining -= 1
             if not remaining:
                 break
@@ -148,9 +258,7 @@ def _dijkstra_packed(s, adj, n, pending, full, targets_qi, ans,
             nd = d + w
             if nd < dist[v]:
                 dist[v] = nd
-                if sink_skip and not adj[v]:
-                    continue  # sink-skip: dist recorded, never pushed
-                if has_zero and w == 0:
+                if w == 0:
                     zero_q.append(v)
                 elif nd < best_d:
                     if best_v != -1:
@@ -159,38 +267,63 @@ def _dijkstra_packed(s, adj, n, pending, full, targets_qi, ans,
                     best_v = v
                 else:
                     _push(heap, (nd << _SHIFT) | v)
-        # Chain jump: best_v is the global minimum, so process it next
-        # with no heap round-trip. Otherwise it MUST be pushed — a held
-        # best that is neither jumped to nor pushed is lost forever.
         if best_v != -1:
             if (not zero_q
                     and (not heap or best_d <= (heap[0] >> _SHIFT))):
                 jump_v, jump_d = best_v, best_d
             else:
                 _push(heap, (best_d << _SHIFT) | best_v)
-    if full:
-        for t, qi in targets_qi:
-            d = dist[t]
-            ans[qi] = d if d != _INF else -1
 
 
-def _dial_full(s, adj, n, max_w, targets_qi, ans, _INF=INF):
-    """Dial's circular buckets for small integer weights (full SSSP).
-    Every queued distance lies in [cur, cur + max_w], so buckets of size
-    max_w + 1 are exact. Sinks are recorded but never enqueued."""
-    size = max_w + 1
-    buckets = [[] for _ in range(size)]
+def _dial2_full(src, adj, n, targets, ans_pair, cache, sink_skip,
+                _pop=heappop, _push=heappush, _INF=INF,
+                _SHIFT=SHIFT, _MASK=MASK, _B=1024):
+    """2-tier Dial + overflow heap (fix 6) for max_w in (256, 65536]
+    with mostly small weights (f08: 1..1000 + a few highways).
+    Buckets of size B=1024 hold relaxations with nd - cur < B (O(1),
+    no heap); farther relaxations go to a packed overflow heap. When
+    the buckets empty, cur jumps to the overflow minimum. Overflow
+    items due (d <= cur) are moved into the current bucket first --
+    due items always have d == cur, because cur advances by 1s and
+    the drain is checked every iteration, so the bucket order stays
+    exact. Zero weights work: nd - cur == 0 lands in the current
+    bucket. Sinks are recorded but never enqueued when sink_skip."""
+    BMASK = _B - 1
+    buckets = [[] for _ in range(_B)]
+    overflow = []
     dist = [_INF] * n
-    dist[s] = 0
-    buckets[0].append(s)
+    dist[src] = 0
+    buckets[0].append(src)
     nonempty = 1
     cur = 0
     idx = 0
-    while nonempty:
+    while nonempty or overflow:
+        # Move due overflow items (d <= cur, hence d == cur) into the
+        # current bucket so the single drain loop below processes them.
+        while overflow and (overflow[0] >> _SHIFT) <= cur:
+            key = _pop(overflow)
+            d = key >> _SHIFT
+            u = key & _MASK
+            if d != dist[u]:
+                continue  # stale overflow entry
+            bkt = buckets[idx]
+            if not bkt:
+                nonempty += 1
+            bkt.append(u)
+        if not nonempty:
+            # Buckets empty: jump cur to the overflow minimum.
+            key = _pop(overflow)
+            d = key >> _SHIFT
+            u = key & _MASK
+            if d != dist[u]:
+                continue  # stale; loop again for the next minimum
+            cur = d
+            idx = cur & BMASK
+            buckets[idx].append(u)
+            nonempty = 1
+        # Advance to the next non-empty bucket and drain it fully.
         while not buckets[idx]:
-            idx += 1
-            if idx == size:
-                idx = 0
+            idx = (idx + 1) & BMASK
             cur += 1
         b = buckets[idx]
         while b:
@@ -198,12 +331,62 @@ def _dial_full(s, adj, n, max_w, targets_qi, ans, _INF=INF):
             if dist[u] != cur:
                 continue  # stale entry (improved after queueing)
             for e in adj[u]:
-                v = e & MASK
-                nd = cur + (e >> SHIFT)
+                v = e & _MASK
+                w = e >> _SHIFT
+                nd = cur + w
+                if nd < dist[v]:
+                    dist[v] = nd
+                    if sink_skip and not adj[v]:
+                        continue  # sink-skip: dist recorded, never pushed
+                    if nd - cur < _B:
+                        bi = nd & BMASK
+                        bkt = buckets[bi]
+                        # Appends to the bucket being drained (nd == cur,
+                        # zero edges) must NOT touch the count.
+                        if not bkt and bi != idx:
+                            nonempty += 1
+                        bkt.append(v)
+                    else:
+                        _push(overflow, (nd << _SHIFT) | v)
+        nonempty -= 1
+        idx = (idx + 1) & BMASK
+        cur += 1
+    for t in targets:
+        d = dist[t]
+        ans_pair[(src, t)] = _cb(d if d != _INF else -1, cache)
+
+
+def _dial_full(src, adj, n, max_w, targets, ans_pair, cache,
+               _INF=INF, _MASK=MASK, _SHIFT=SHIFT):
+    """Dial's circular buckets for small integer weights (full SSSP).
+    Every queued distance lies in [cur, cur + max_w], so a power-of-2
+    bucket count > max_w is exact, and nd % size becomes nd & bmask
+    (fix 4). Sinks are recorded but never enqueued."""
+    size = 1 << max(1, max_w.bit_length())
+    bmask = size - 1
+    buckets = [[] for _ in range(size)]
+    dist = [_INF] * n
+    dist[src] = 0
+    buckets[0].append(src)
+    nonempty = 1
+    cur = 0
+    idx = 0
+    while nonempty:
+        while not buckets[idx]:
+            idx = (idx + 1) & bmask
+            cur += 1
+        b = buckets[idx]
+        while b:
+            u = b.pop()
+            if dist[u] != cur:
+                continue  # stale entry (improved after queueing)
+            for e in adj[u]:
+                v = e & _MASK
+                nd = cur + (e >> _SHIFT)
                 if nd < dist[v]:
                     dist[v] = nd
                     if adj[v]:
-                        bi = nd % size
+                        bi = nd & bmask
                         bkt = buckets[bi]
                         # Appends to the bucket being drained (nd == cur,
                         # zero edges) must NOT touch the count: this
@@ -212,13 +395,11 @@ def _dial_full(s, adj, n, max_w, targets_qi, ans, _INF=INF):
                             nonempty += 1
                         bkt.append(v)
         nonempty -= 1
-        idx += 1
-        if idx == size:
-            idx = 0
+        idx = (idx + 1) & bmask
         cur += 1
-    for t, qi in targets_qi:
+    for t in targets:
         d = dist[t]
-        ans[qi] = d if d != _INF else -1
+        ans_pair[(src, t)] = _cb(d if d != _INF else -1, cache)
 
 
 def solve(data: bytes) -> bytes:
@@ -245,70 +426,71 @@ def solve(data: bytes) -> bytes:
     qs = nums[edge_end:edge_end + 2 * q:2]
     ts = nums[edge_end + 1:edge_end + 2 * q:2]
 
-    # Group queries by source; s == t answers 0 immediately.
+    # Dedup queries as C-built tuple pairs (f06: 50,000 -> 25).
+    # Grouping touches only unique pairs.
     by_source = {}
-    ans = [None] * q
-    for qi in range(q):
-        s = qs[qi]
-        t = ts[qi]
+    ans_pair = {}
+    for s, t in set(zip(qs, ts)):
         if s == t:
-            ans[qi] = 0
+            ans_pair[(s, t)] = b"0"
         else:
-            by_source.setdefault(s, []).append((t, qi))
+            by_source.setdefault(s, []).append(t)
 
     if not by_source:
         # Every query was s == t: the graph is never needed.
-        return b"\n".join(b"0" for _ in ans) + b"\n"
+        return (b"\n".join(map(ans_pair.__getitem__, zip(qs, ts)))
+                + b"\n")
 
-    # Build packed adjacency (skip self-loops: never useful, see
-    # docstring). Track max weight, zero edges, and sink count so the
-    # engines can adapt.
+    # Build packed adjacency (skip self-loops: never useful).
+    # max_w / has_zero / sink_count are C builtins (fix 2).
     adj = [[] for _ in range(n)]
-    max_w = 0
-    has_zero = False
     for u, v, w in zip(us, vs, ws):
         if u != v:
             adj[u].append((w << SHIFT) | v)
-            if w > max_w:
-                max_w = w
-            elif w == 0:
-                has_zero = True
-    sink_count = 0
-    for a in adj:
-        if not a:
-            sink_count += 1
-    sink_skip = sink_count > max(64, n // 32)
+    max_w = max(ws)
+    has_zero = min(ws) == 0
+    sink_skip = adj.count([]) > max(64, n // 32)
 
+    cache = {}
     many_sources = len(by_source) > 12
     for s, targets in by_source.items():
-        pending = {}
-        for t, qi in targets:
-            pending.setdefault(t, []).append(qi)
+        if not adj[s]:
+            # Source with no outgoing edge: every target unreachable.
+            for t in targets:
+                ans_pair[(s, t)] = b"-1"
+            continue
+        pending = {t: (s, t) for t in targets}
         if many_sources:
-            _dijkstra_dict(s, adj, pending, ans)
+            _dijkstra_dict(s, adj, pending, ans_pair, cache)
+            # Whatever is left in pending was never settled: unreachable.
+            for pair in pending.values():
+                ans_pair[pair] = b"-1"
         elif len(pending) > 1000:
-            # Full SSSP: Dial for tiny weights, else packed heap.
+            # Full SSSP: Dial for tiny weights, 2-tier Dial for
+            # mid-range max_w (f08 class), else specialized heap.
             if max_w <= 256:
-                _dial_full(s, adj, n, max_w, targets, ans)
+                _dial_full(s, adj, n, max_w, targets, ans_pair, cache)
+            elif max_w <= 65536:
+                _dial2_full(s, adj, n, targets, ans_pair, cache, sink_skip)
+            elif has_zero:
+                _dijkstra_full_zero(s, adj, n, targets, ans_pair, cache,
+                                    sink_skip)
+            elif sink_skip:
+                _dijkstra_full_nozero_sink(s, adj, n, targets, ans_pair,
+                                           cache)
             else:
-                _dijkstra_packed(s, adj, n, None, True, targets, ans,
-                                 sink_skip, has_zero)
+                _dijkstra_full_nozero(s, adj, n, targets, ans_pair, cache)
         else:
-            _dijkstra_packed(s, adj, n, pending, False, None, ans,
-                             False, has_zero)
+            if has_zero:
+                _dijkstra_early_zero(s, adj, n, pending, ans_pair, cache)
+            else:
+                _dijkstra_early_nozero(s, adj, n, pending, ans_pair,
+                                       cache)
+            # Whatever is left in pending was never settled: unreachable.
+            for pair in pending.values():
+                ans_pair[pair] = b"-1"
 
-    # Answers are ints now; convert to bytes once per unique value.
-    cache = {}
-    out = []
-    for d in ans:
-        if d is None:
-            d = -1
-        b = cache.get(d)
-        if b is None:
-            b = str(d).encode()
-            cache[d] = b
-        out.append(b)
-    return b"\n".join(out) + b"\n"
+    return (b"\n".join(map(ans_pair.__getitem__, zip(qs, ts))) + b"\n")
 
 
 def main(argv):
